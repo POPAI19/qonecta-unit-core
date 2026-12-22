@@ -44,6 +44,7 @@ class CarPlayMediaEngine(
     )
 
     private data class AudioMeta(
+        val session: AirPlaySession,
         val type: Int,
         val format: AudioFormat,
         val connectionId: Any?,
@@ -128,7 +129,7 @@ class CarPlayMediaEngine(
         runCatching { AppLog.i("[CarPlayMedia] $audioFmtMsg") }
         val connectionId = stream["streamConnectionID"]
         val latencyMs = (stream["audioLatencyMs"] as? Number)?.toInt() ?: 0
-        val meta = AudioMeta(type, format, connectionId, latencyMs)
+        val meta = AudioMeta(session, type, format, connectionId, latencyMs)
         val microphone = microphoneConfig(session, type, stream, format)
         if (microphone != null) pendingMicrophone[type] = microphone
 
@@ -252,7 +253,7 @@ class CarPlayMediaEngine(
     }
 
     override fun onFeedback(session: AirPlaySession): Map<String, Any?>? {
-        val active = audioMeta.values.toList()
+        val active = audioMeta.values.filter { it.session === session }
         if (active.isEmpty()) return null
         val streams = active.map { meta ->
             val entry = linkedMapOf<String, Any?>(
@@ -293,21 +294,19 @@ class CarPlayMediaEngine(
     override fun onSessionClosed(session: AirPlaySession) {
         clearPendingIapTunnel(session)
         val sessionStreams = streams.keys.filter { it.session === session }
-        sessionStreams
-            .filter { isScreenStreamType(it.type) }
-            .forEach { sink.onScreenStreamActive(it.type, false) }
-        val activeAudioTypes = buildSet {
-            addAll(audioMeta.keys)
-            addAll(sessionStreams.map { it.type }.filter { it == STREAM_TYPE_MAIN_AUDIO || it == 101 || it == 102 })
+        // After a Wi-Fi drop the iPhone reconnects before the old control socket times out, so the old session
+        // closes while the new one plays. Stop only outputs this session still owns, or the new one goes silent.
+        val ownedScreens = sessionStreams.map { it.type }.filter { type ->
+            isScreenStreamType(type) && streams.keys.none { it.type == type && it.session !== session }
         }
-        val activeMicTypes = pendingMicrophone.keys.toList()
         sessionStreams.forEach { streams.remove(it)?.close() }
-        audioMeta.clear()
-        pendingMicrophone.clear()
-        activeMicTypes.forEach { sink.onMicrophoneStopped(it) }
-        activeAudioTypes.forEach { sink.onAudioStopped(it) }
-        audioCaptures.values.forEach(AudioPacketCapture::close)
-        audioCaptures.clear()
+        ownedScreens.forEach { sink.onScreenStreamActive(it, false) }
+        audioMeta.entries.filter { it.value.session === session }.forEach { (type, meta) ->
+            if (!audioMeta.remove(type, meta)) return@forEach
+            if (pendingMicrophone.remove(type) != null) sink.onMicrophoneStopped(type)
+            audioCaptures.remove(type)?.close()
+            sink.onAudioStopped(type)
+        }
     }
 
     private fun replacePendingIapTunnel(session: AirPlaySession, next: PendingIapTunnel) {
@@ -366,6 +365,12 @@ class CarPlayMediaEngine(
             key = key,
             codec = format.codec,
             bitrate = if (format.codec == AudioCodecKind.OPUS) opusBitrate else null,
+            opusClockRate = when {
+                formatBits and OPUS_48K != 0L -> 48_000
+                formatBits and OPUS_24K != 0L -> 24_000
+                formatBits and OPUS_16K != 0L -> 16_000
+                else -> 48_000
+            },
         )
     }
 
@@ -397,6 +402,7 @@ class CarPlayMediaEngine(
         const val DATASTREAM_OUTPUT_KEY = "DataStream-Output-Encryption-Key"
         const val DATASTREAM_INPUT_KEY = "DataStream-Input-Encryption-Key"
         const val IAP_DATASTREAM_UUID = "E9459FD0-BCAD-4C45-820F-1E72447EF2F2"
+        const val OPUS_16K = 0x10000000L
         const val OPUS_24K = 0x20000000L
         const val OPUS_48K = 0x40000000L
     }

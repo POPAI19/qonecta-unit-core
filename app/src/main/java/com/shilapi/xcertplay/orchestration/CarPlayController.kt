@@ -136,7 +136,6 @@ internal fun isRetryableCarPlayError(error: Throwable, message: String): Boolean
     }
     val lower = message.lowercase(Locale.US)
     val nonRetryableMarkers = listOf(
-        "bluetooth is not enabled",
         "bluetooth adapter is unavailable",
         "no longer paired",
         "no unambiguous bonded iphone",
@@ -917,6 +916,9 @@ class CarPlayController(
 
             val adapter = bluetoothAdapter
                 ?: throw IOException("Bluetooth adapter is unavailable")
+            val btDeadline = SystemClock.elapsedRealtime() + BLUETOOTH_ON_WAIT_MILLIS
+            while (!adapter.isEnabled && !isStaleWirelessRun(generation) &&
+                SystemClock.elapsedRealtime() < btDeadline) SystemClock.sleep(250)
             if (!adapter.isEnabled) throw IOException("Bluetooth is not enabled")
             val device = selectWirelessBluetoothDevice(adapter)
             val hostBluetoothMac = accessoryBluetoothMac(adapter)
@@ -1031,7 +1033,10 @@ class CarPlayController(
                 timeoutMillis = controlLoopTimeoutMillis(),
                 locationProvider = locationProvider,
                 onIncoming = ::onRouteFrame,
-                onProgress = ::debugLog,
+                onProgress = { message ->
+                    debugLog(message)
+                    if (message.startsWith("iap2 tx=0x4301")) armFirstTcpWatchdog(generation)
+                },
             )
             if (isStaleWirelessRun(generation)) {
                 closeWirelessStack()
@@ -1068,6 +1073,7 @@ class CarPlayController(
                 }
                 Iap2WirelessControlTerminal.TIMED_OUT ->
                     if (!wirelessActiveReported.get()) {
+                        if (activeSession == null) throw IOException("Wireless CarPlay control window expired")
                         onStatus(CarPlayStatus.ControlEnded)
                     }
             }
@@ -1210,6 +1216,14 @@ class CarPlayController(
             isDaemon = true
             start()
         }
+    }
+
+    private fun armFirstTcpWatchdog(generation: Int) {
+        mainHandler.postDelayed({
+            if (!isStaleWirelessRun(generation) && activeSession == null &&
+                vpnService?.hasConnection() != true
+            ) fail(IOException("The iPhone did not open AirPlay after StartSession"))
+        }, FIRST_TCP_TIMEOUT_MILLIS)
     }
 
     private fun armWirelessHandoffWatchdog(generation: Int) {
@@ -2155,6 +2169,8 @@ class CarPlayController(
         private const val PERMISSION_POLL_TIMEOUT_MILLIS = 120_000L
         private const val DEVICE_AVAILABILITY_POLL_INTERVAL_MILLIS = 2_000L
         private const val WIRELESS_HANDOFF_TIMEOUT_MILLIS = 45_000L
+        private const val FIRST_TCP_TIMEOUT_MILLIS = 30_000L
+        private const val BLUETOOTH_ON_WAIT_MILLIS = 10_000L
         private const val RFCOMM_CONNECT_TIMEOUT_MILLIS = 15_000L
         private const val MAXIMUM_REENUMERATION_ATTEMPTS = 2
         private const val EXECUTOR_CLOSE_TIMEOUT_MILLIS = 2_000L

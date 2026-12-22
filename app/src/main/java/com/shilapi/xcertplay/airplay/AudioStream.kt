@@ -216,27 +216,24 @@ class AudioStream(
             return
         }
 
+        // Insert and deliver under one lock: the data and RTCP threads otherwise overtake each other.
         val res = synchronized(reorderLock) {
             reorder.insert(seq, decoded, System.nanoTime() / 1_000_000L, isRetransmit = isRetransmit)
+                .also { result -> result.ready.forEach { deliverPacket(it, listener) } }
         }
         if (res.recoveredFromRetransmit) retransmitRecovered.incrementAndGet()
         if (res.expiredMissing > 0) retransmitExpired.addAndGet(res.expiredMissing)
         res.retransmit?.let { sendRetransmitRequest(it.firstSeq, it.count) }
-        for (item in res.ready) {
-            deliverPacket(item, listener)
-        }
     }
 
     private fun drainExpiredReordered(listener: Listener) {
         val reorder = reorderBuffer ?: return
         val res = synchronized(reorderLock) {
             reorder.drainExpired(System.nanoTime() / 1_000_000L)
+                .also { result -> result.ready.forEach { deliverPacket(it, listener) } }
         }
         if (res.expiredMissing > 0) retransmitExpired.addAndGet(res.expiredMissing)
         res.retransmit?.let { sendRetransmitRequest(it.firstSeq, it.count) }
-        for (item in res.ready) {
-            deliverPacket(item, listener)
-        }
     }
 
     private fun deliverPacket(decoded: DecodedAudioPacket, listener: Listener) {

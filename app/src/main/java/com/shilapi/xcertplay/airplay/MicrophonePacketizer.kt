@@ -14,7 +14,13 @@ data class MicrophoneConfig(
     val key: ByteArray,
     val codec: AudioCodecKind = AudioCodecKind.LPCM,
     val bitrate: Int? = null,
+    /** RTP clock of the negotiated Opus format; DiPlay measured the iPhone counting 480 per 20 ms at 24 kHz. */
+    val opusClockRate: Int = 48_000,
 ) {
+    /** How far one packet moves the RTP timestamp. Opus is always captured at 48 kHz, whatever its clock. */
+    val rtpSamplesPerPacket: Int
+        get() = if (codec == AudioCodecKind.OPUS) opusClockRate / 50 else samplesPerPacket
+
     val samplesPerPacket: Int
         get() = if (codec == AudioCodecKind.OPUS) {
             OPUS_SAMPLES_PER_PACKET

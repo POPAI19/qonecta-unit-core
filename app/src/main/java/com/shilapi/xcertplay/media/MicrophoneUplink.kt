@@ -3,6 +3,9 @@ package com.shilapi.xcertplay.media
 import android.media.AudioFormat as AndroidAudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AudioEffect
+import android.media.audiofx.NoiseSuppressor
 import android.util.Log
 import com.shilapi.xcertplay.airplay.AudioCodecKind
 import com.shilapi.xcertplay.airplay.MicrophoneConfig
@@ -25,6 +28,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class MicrophoneUplink(
     private val config: MicrophoneConfig,
     private val enabled: Boolean = false,
+    private val echoCanceler: Boolean = true,
+    private val noiseSuppressor: Boolean = true,
 ) : Closeable {
     private val running = AtomicBoolean(false)
     private val firstPacketLogged = AtomicBoolean(false)
@@ -33,6 +38,8 @@ internal class MicrophoneUplink(
     @Volatile private var opusEncoder: OpusEncoder? = null
     private var thread: Thread? = null
     private var framesLogged = 0
+    private val effects = ArrayList<AudioEffect>()
+    private var sendFailingSinceNs = 0L
 
     fun start(): Boolean {
         if (!enabled) {
@@ -116,6 +123,9 @@ internal class MicrophoneUplink(
             return false
         }
 
+        // Same voice priority as the receive side, so a busy car network does not queue speech behind video.
+        runCatching { nextSocket.trafficClass = DSCP_EF_AUDIO }
+        attachEffects(nextRecorder.audioSessionId)
         recorder = nextRecorder
         socket = nextSocket
         opusEncoder = nextEncoder
@@ -139,21 +149,53 @@ internal class MicrophoneUplink(
         }
     }
 
+    /** Android Auto's car microphone already did this; CarPlay calls sent the speakers' sound back as echo. */
+    private fun attachEffects(sessionId: Int) {
+        if (echoCanceler) runCatching {
+            if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(sessionId)?.let { effects.add(it) }
+        }
+        if (noiseSuppressor) runCatching {
+            if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(sessionId)?.let { effects.add(it) }
+        }
+        effects.forEach { runCatching { it.enabled = true } }
+        Log.i(TAG, "microphone effects attached=${effects.size}")
+    }
+
     private fun capture(recorder: AudioRecord, socket: DatagramSocket) {
         val frame = ByteArray(config.frameBytes)
-        val readBuffer = ByteArray(maxOf(frame.size, MIN_READ_BYTES))
+        // One frame per read. The old 2,048-byte read held speech for 64 ms at 16 kHz and sent it in lumps.
+        val readBuffer = ByteArray(frame.size)
+        runCatching {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+        }
         val counters = MicrophoneCounters()
         var filled = 0
+        var restarts = 0
+        var lastAudioNs = System.nanoTime()
         try {
             while (running.get()) {
                 val count = recorder.read(readBuffer, 0, readBuffer.size, AudioRecord.READ_BLOCKING)
-                if (count < 0) {
-                    if (running.get()) Log.e(TAG, "microphone read failed code=$count")
-                    return
-                }
-                if (count == 0) {
+                if (count <= 0) {
+                    if (!running.get()) return
+                    // One bad read as the car enters call mode used to end the microphone for the whole call, and
+                    // empty reads (seen on a Leapmotor T03) spun this thread forever without sending anything.
+                    val now = System.nanoTime()
+                    if (count < 0 || now - lastAudioNs > MIC_SILENCE_NS) {
+                        if (count == AudioRecord.ERROR_DEAD_OBJECT || restarts >= MAX_MIC_RESTARTS) {
+                            Log.e(TAG, "microphone read failed code=$count restarts=$restarts")
+                            return
+                        }
+                        restarts++
+                        lastAudioNs = now
+                        Log.w(TAG, "microphone read code=$count; restarting capture ($restarts)")
+                        runCatching { recorder.stop() }
+                        Thread.sleep(MIC_RETRY_MS * restarts)
+                        if (!running.get()) return
+                        runCatching { recorder.startRecording() }
+                    } else Thread.sleep(MIC_EMPTY_READ_MS)
                     continue
                 }
+                lastAudioNs = System.nanoTime()
                 var offset = 0
                 while (offset < count && running.get()) {
                     val copied = minOf(frame.size - filled, count - offset)
@@ -190,7 +232,7 @@ internal class MicrophoneUplink(
                 socket = socket,
                 counters = counters,
                 body = body,
-                samples = config.samplesPerPacket,
+                samples = config.rtpSamplesPerPacket,
             )
         }
     }
@@ -210,6 +252,7 @@ internal class MicrophoneUplink(
         )
         try {
             socket.send(DatagramPacket(packet, packet.size, config.host, config.port))
+            sendFailingSinceNs = 0L
             if (firstPacketLogged.compareAndSet(false, true)) {
                 Log.i(
                     TAG,
@@ -219,7 +262,15 @@ internal class MicrophoneUplink(
                 )
             }
         } catch (error: Exception) {
-            if (running.get()) throw error
+            if (!running.get()) return
+            // A Wi-Fi hiccup fails one send (network unreachable). It must cost one frame, not the whole call.
+            val now = System.nanoTime()
+            if (sendFailingSinceNs == 0L) {
+                sendFailingSinceNs = now
+                Log.w(TAG, "microphone send failed; keeping the call microphone open", error)
+            }
+            if (now - sendFailingSinceNs > SEND_GIVE_UP_NS) throw error
+            return
         }
     }
 
@@ -252,6 +303,8 @@ internal class MicrophoneUplink(
     @Synchronized
     private fun release() {
         running.set(false)
+        effects.forEach { runCatching { it.release() } }
+        effects.clear()
         val currentRecorder = recorder
         recorder = null
         try {
@@ -272,8 +325,13 @@ internal class MicrophoneUplink(
     }
 
     private companion object {
+        const val MAX_MIC_RESTARTS = 5
+        const val MIC_SILENCE_NS = 1_000_000_000L
+        const val MIC_RETRY_MS = 60L
+        const val MIC_EMPTY_READ_MS = 10L
         const val TAG = "xcertplay-usb"
-        const val MIN_READ_BYTES = 2_048
+        const val DSCP_EF_AUDIO = 0xB8
+        const val SEND_GIVE_UP_NS = 15_000_000_000L
         const val CLOSE_JOIN_MILLIS = 500L
     }
 }

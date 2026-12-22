@@ -29,7 +29,10 @@ internal object P2pStartupRecovery {
             if (frequencies.add(frequency)) add(P2pCreationRequest(mode, frequency))
         }
         if (preferred?.mode == P2pCreationMode.SYSTEM_DEFAULT && preferred.frequencyMHz == null) add(preferred)
-        else preferred?.frequencyMHz?.let(::rememberedFrequency)?.let { channel(it.mode, it.frequencyMHz!!) }
+        else preferred?.frequencyMHz?.let(::rememberedFrequency)
+            // An unaligned 2.4 GHz success was only the fallback: keep trying 5 GHz first.
+            ?.takeIf { it.frequencyMHz!! > 5000 || it.frequencyMHz == stationFrequency }
+            ?.let { channel(it.mode, it.frequencyMHz!!) }
         if (aligned24) channel(P2pCreationMode.ALIGNED_2_GHZ, requireNotNull(stationFrequency))
         if (aligned5) channel(P2pCreationMode.ALIGNED_5_GHZ, requireNotNull(stationFrequency))
         fun twoGhz() = listOf(2437, 2412, 2462).forEach { channel(P2pCreationMode.FIXED_2_GHZ, it) }
@@ -49,8 +52,8 @@ internal object P2pStartupRecovery {
         request: (P2pCreationRequest) -> Unit,
     ): P2pCreationRequest {
         val modes = plan(stationFrequency, preferred)
-        var retriedBusy = false
         for ((index, mode) in modes.withIndex()) {
+            var retriedBusy = false
             while (true) {
                 try {
                     request(mode)
@@ -61,7 +64,8 @@ internal object P2pStartupRecovery {
                             retriedBusy = true
                             beforeRetry()
                         }
-                        failure.reason == WifiP2pManager.ERROR && index < modes.lastIndex -> {
+                        (failure.reason == WifiP2pManager.ERROR || failure.reason == WifiP2pManager.BUSY) &&
+                            index < modes.lastIndex -> {
                             beforeRetry()
                             break
                         }

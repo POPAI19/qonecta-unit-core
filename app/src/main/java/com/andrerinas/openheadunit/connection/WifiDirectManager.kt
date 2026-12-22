@@ -1784,6 +1784,9 @@ class WifiDirectManager(private val context: Context) : WifiP2pManager.Connectio
         removeOwnedGroup(mgr, ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 if (supersededByStop(gen, "5GHz band-mismatch retry")) return
+                // The disconnect broadcast may come later than the 150 ms create delay.
+                isGroupOwner = false
+                isConnected = false
                 delayedCreateQuietGroup(0)
             }
             override fun onFailure(reason: Int) {

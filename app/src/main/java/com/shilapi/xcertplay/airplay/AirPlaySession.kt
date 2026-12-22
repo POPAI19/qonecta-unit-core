@@ -342,6 +342,14 @@ class AirPlaySession(
     }
 
     private fun handle(request: RtspMessage.Request): RtspMessage.Response {
+        // The shared key exists after the first pair-verify message, before the phone has proved who it is. Streams
+        // opened then could send cabin audio to any device on the car's network. Loopback is the built-in simulator.
+        if ((request.method == "SETUP" || request.method == "RECORD") &&
+            !pairVerify.isVerified && socket.inetAddress?.isLoopbackAddress != true
+        ) {
+            debugLog("airplay ${request.method} refused: pairing not verified")
+            return RtspMessage.Response(status = 403)
+        }
         when (request.method) {
             "SETUP" -> return handleSetup(request)
             "RECORD" -> {

@@ -3067,7 +3067,19 @@ class CarPlayHostActivity : ComponentActivity() {
                     }
                 }
             },
+            audioFocusAllowed = {
+                // Same setting and same reason as Android Auto; see PlaybackFocusPolicy.
+                val context = applicationContext
+                when (com.andrerinas.openheadunit.utils.Settings(context).effectivePlaybackFocusMode) {
+                    com.andrerinas.openheadunit.aap.PlaybackFocusPolicy.Mode.NEVER -> false
+                    com.andrerinas.openheadunit.aap.PlaybackFocusPolicy.Mode.ALWAYS -> true
+                    com.andrerinas.openheadunit.aap.PlaybackFocusPolicy.Mode.AUTO ->
+                        com.andrerinas.openheadunit.utils.BluetoothHelper.a2dpMediaLinkState(context) != true
+                }
+            },
             experimentalCarMicEnabled = microphoneAvailable,
+            micEchoCanceler = com.andrerinas.openheadunit.utils.Settings(this).micEchoCanceler,
+            micNoiseSuppressor = com.andrerinas.openheadunit.utils.Settings(this).micNoiseSuppressor,
             alternateScreenEnabled = alternateVideoWidth != null && alternateVideoHeight != null,
         )
     }

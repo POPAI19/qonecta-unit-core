@@ -86,6 +86,11 @@ internal class AudioReorderBuffer<T>(
         while (pending.size > maxBuffered) {
             expired += advanceToNextBuffered(out, nowMs)
         }
+        // drainExpired() only runs when the socket goes quiet. Music packets arrive every ~21 ms, inside the
+        // 25 ms read timeout, so an unrecovered loss must also expire here or it holds the music back.
+        if (pending.isNotEmpty() && nowMs - gapWaitSinceMs >= maxHoldMs) {
+            expired += advanceToNextBuffered(out, nowMs)
+        }
 
         val req = nextRetransmitRequest(nowMs)
         return Result(

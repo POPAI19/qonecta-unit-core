@@ -45,7 +45,10 @@ class AndroidMediaSink(
     private val onAudioDiagnostic: (String) -> Unit = {},
     audioManager: AudioManager? = null,
     onExternalAudioFocusLost: () -> Unit = {},
+    audioFocusAllowed: () -> Boolean = { true },
     private val experimentalCarMicEnabled: Boolean = false,
+    private val micEchoCanceler: Boolean = true,
+    private val micNoiseSuppressor: Boolean = true,
     private val alternateScreenEnabled: Boolean = false,
 ) : MediaSink {
     private val screenStateLock = Any()
@@ -59,7 +62,7 @@ class AndroidMediaSink(
     private val pendingVideoCodec = ConcurrentHashMap<Int, VideoCodec>()
     private val videoRecoveryHandlers = ConcurrentHashMap<Int, () -> Unit>()
     private val videoDiagnosticHandlers = ConcurrentHashMap<Int, (String) -> Unit>()
-    private val audioFocusController = CarPlayAudioFocusController(audioManager, onExternalAudioFocusLost)
+    private val audioFocusController = CarPlayAudioFocusController(audioManager, onExternalAudioFocusLost, audioFocusAllowed)
     private val recoveryPending = AtomicBoolean(false)
     private val recoveryExecutor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "carplay-video-recovery").apply { isDaemon = true }
@@ -148,7 +151,11 @@ class AndroidMediaSink(
     }
 
     override fun onAudioRtp(type: Int, format: AudioFormat, rtp: ByteArray, sample: Int) {
-        audioRenderer(type, format).submit(rtp, sample)
+        // A renderer replaced after a format change is started here; one that never starts drops every packet.
+        val renderer = audioRenderer(type, format)
+        renderer.start()
+        audioFocusController.onAudioActivity(System.nanoTime() / 1_000_000L, type)
+        renderer.submit(rtp, sample)
     }
 
     override fun onAudioStopped(type: Int) {
@@ -159,7 +166,8 @@ class AndroidMediaSink(
     override fun onMicrophoneStarted(type: Int, config: MicrophoneConfig) {
         if (!experimentalCarMicEnabled) return
         microphoneUplinks.remove(type)?.close()
-        val uplink = MicrophoneUplink(config, enabled = true)
+        val uplink = MicrophoneUplink(config, enabled = true, echoCanceler = micEchoCanceler,
+            noiseSuppressor = micNoiseSuppressor)
         if (uplink.start()) {
             microphoneUplinks[type] = uplink
         } else {
@@ -211,7 +219,8 @@ class AndroidMediaSink(
         val existing = audioRenderers[type]
         if (existing?.format == format) return existing
         existing?.close()
-        return AudioRenderer(format, advancedAudioChannelMapping, mediaBufferMillis, onAudioDiagnostic, music).also { audioRenderers[type] = it }
+        return AudioRenderer(format, advancedAudioChannelMapping, mediaBufferMillis, onAudioDiagnostic, music,
+            onOutputLost = audioFocusController::onOutputLost).also { audioRenderers[type] = it }
     }
 
     private companion object {
@@ -627,6 +636,7 @@ private class AudioRenderer(
     private val report: (String) -> Unit,
     /** Music (not Siri, navigation or calls): gets «Mejoras de sonido». */
     val music: Boolean = false,
+    private val onOutputLost: () -> Unit = {},
 ) : Closeable {
     private data class AudioPacket(val rtp: ByteArray, val sample: Int)
 
@@ -656,14 +666,20 @@ private class AudioRenderer(
     private var statsWindowStartNs = 0L
     private var statsLastUnderruns = 0
     private var bytesPerSecond = 0
-    private val bufferProgress = AudioBufferProgress(if (format.channels >= 2) 4 else 2)
+    private val watchdog = AudioOutputWatchdog()
+    private val callGuard = if (format.audioType == "telephony") CallLatencyGuard() else null
+    private var callFrameMs = CALL_PACKET_MS
+    private var codecRetryAtNs = 0L
+    private var codecFailures = 0
+    private var bufferProgress = AudioBufferProgress(if (format.channels >= 2) 4 else 2)
     private var underrunsAtPlaybackStart = 0
     private var lastPcmWriteNs = 0L
     private var rebufferCount = 0
     private val thread = Thread(::run, "carplay-audio").apply { isDaemon = true }
 
+    @Synchronized
     fun start() {
-        if (started) return
+        if (started || !running) return
         started = true
         thread.start()
     }
@@ -674,6 +690,8 @@ private class AudioRenderer(
             val now = System.nanoTime()
             val previous = lastArrivalNs.getAndSet(now)
             if (previous != 0L) maxArrivalGapMs.accumulateAndGet((now - previous) / 1_000_000L, ::maxOf)
+            // Only a pause makes a native blocking write return; the worker then replaces the track.
+            watchdog.packetArrived(now) { runCatching { track?.pause() } }
         }
         if (!started || !queue.offer(AudioPacket(rtp, sample))) {
             if (started) packetsDropped.incrementAndGet()
@@ -709,27 +727,26 @@ private class AudioRenderer(
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
         }
         try {
-            when (format.codec) {
-                AudioCodecKind.AAC_LC -> configureCodec(MediaFormat.MIMETYPE_AUDIO_AAC)
-                AudioCodecKind.OPUS -> configureCodec(MediaFormat.MIMETYPE_AUDIO_OPUS)
-                AudioCodecKind.LPCM -> Unit
-            }
+            openCodec()
             createTrack()
+            if (track == null) watchdog.request(AudioOutputWatchdog.Reason.NO_TRACK)
             while (running) {
+                recoverTrackIfDue()
+                recoverCodecIfDue()
                 val first = queue.poll(AUDIO_POLL_MILLIS, TimeUnit.MILLISECONDS)
                 if (first != null) {
-                    handle(first)
+                    handleGuarded(first)
                     // Drain catch-up burst packets promptly so 500 ms Wi-Fi bursts decode cleanly.
                     var burst = 1
                     while (running && burst < MAX_BURST_DRAIN) {
                         val next = queue.poll() ?: break
-                        handle(next)
+                        handleGuarded(next)
                         burst++
                     }
                 }
                 // Output becomes ready asynchronously, including after the last packet of a burst.
                 // Waiting for the next UDP packet can strand decoded sound for hundreds of ms.
-                codec?.let(::drainCodec)
+                guardCodec { codec?.let(::drainCodec) }
                 maintainPlaybackBuffer()
                 logStatsIfDue()
             }
@@ -744,6 +761,62 @@ private class AudioRenderer(
             runCatching { logStatsIfDue(force = true) }
             release()
         }
+    }
+
+    private fun openCodec() {
+        when (format.codec) {
+            AudioCodecKind.AAC_LC -> configureCodec(MediaFormat.MIMETYPE_AUDIO_AAC)
+            AudioCodecKind.OPUS -> configureCodec(MediaFormat.MIMETYPE_AUDIO_OPUS)
+            AudioCodecKind.LPCM -> return
+        }
+        if (codec == null) scheduleCodecRetry()
+    }
+
+    private fun handleGuarded(packet: AudioPacket) = guardCodec { handle(packet) }
+
+    /** A decoder fault used to end this worker, and the stream stayed silent. Reopen the decoder instead. */
+    private inline fun guardCodec(block: () -> Unit) {
+        try {
+            block()
+        } catch (error: IllegalStateException) { // includes MediaCodec.CodecException
+            if (!running) return
+            Log.w(TAG, "audio decoder failed; reopening it", error)
+            report("Audio: decoder failed audioType=${format.audioType} error=${error.javaClass.simpleName}; reopening")
+            val broken = codec
+            codec = null
+            runCatching { broken?.release() }
+            scheduleCodecRetry()
+        }
+    }
+
+    private fun scheduleCodecRetry() {
+        val backoff = AudioOutputWatchdog.BACKOFF_NS
+        codecRetryAtNs = System.nanoTime() + backoff[minOf(codecFailures, backoff.size - 1)]
+        codecFailures++
+    }
+
+    private fun recoverCodecIfDue() {
+        if (codecRetryAtNs == 0L || System.nanoTime() < codecRetryAtNs) return
+        codecRetryAtNs = 0L
+        openCodec()
+    }
+
+    /** Worker: replaces a track that makes no sound. The new one refills from the next decoded packet. */
+    private fun recoverTrackIfDue() {
+        val reason = watchdog.takeDue(System.nanoTime()) ?: return
+        if (!running) return
+        report("Audio: output lost audioType=${format.audioType} reason=$reason; rebuilding track")
+        onOutputLost()
+        releaseTrack()
+        playbackStarted = false
+        prebufferBytes = 0
+        fadeApplied = false
+        bufferProgress = AudioBufferProgress(if (format.channels >= 2) 4 else 2)
+        statsLastUnderruns = 0
+        underrunsAtPlaybackStart = 0
+        createTrack()
+        if (track == null) watchdog.request(AudioOutputWatchdog.Reason.NO_TRACK)
+        else report("Audio: track rebuilt audioType=${format.audioType}")
     }
 
     private fun configureCodec(mime: String) {
@@ -768,8 +841,10 @@ private class AudioRenderer(
                     "csd0=${aacAudioSpecificConfig().toHexString()}",
             )
         }
+        var candidate: MediaCodec? = null
         codec = try {
             MediaCodec.createDecoderByType(mime).also {
+                candidate = it
                 it.configure(mediaFormat, null, null, 0)
                 it.start()
                 val msg = "audio decoder configured mime=$mime name=${it.name}"
@@ -779,6 +854,7 @@ private class AudioRenderer(
         } catch (error: Exception) {
             Log.e(TAG, "audio decoder configuration failed mime=$mime", error)
             report("Audio: decoderFailed mime=$mime error=${error.javaClass.simpleName}")
+            runCatching { candidate?.release() }
             null
         }
     }
@@ -1053,7 +1129,18 @@ private class AudioRenderer(
     }
 
     private fun writePcm(data: ByteArray, offset: Int = 0, length: Int = data.size) {
+        if (length > 0) codecFailures = 0
         val track = track ?: return
+        // The rest of a lost track's sound; the replacement starts with what comes next.
+        if (watchdog.pendingReason() != null) return
+        if (callGuard != null && bytesPerSecond > 0 && length > 0) {
+            // Packets still compressed count too: they are speech the driver has yet to hear.
+            callFrameMs = (length * 1000L / bytesPerSecond).toInt().coerceAtLeast(1)
+            val inTrackMs = bufferProgress.queuedBytes(track.playbackHeadPosition) * 1000L / bytesPerSecond
+            val backlogMs = (inTrackMs + queue.size.toLong() * callFrameMs).toInt()
+            if (callGuard.shouldDrop(System.nanoTime() / 1_000_000L, backlogMs, callFrameMs,
+                    CallLatencyGuard.isQuiet(data, offset, length))) return
+        }
         if (!firstPcmLogged && length > 0) {
             firstPcmLogged = true
             val end = minOf(data.size, offset + minOf(length, 16))
@@ -1067,16 +1154,35 @@ private class AudioRenderer(
         }
         // Core Phase 0: clean unity gain (no 145% software soft-clipping distortion).
         var written = 0
-        while (written < length && running) {
+        while (written < length && running && watchdog.pendingReason() == null) {
             val writeLength = if (playbackStarted) {
                 length - written
             } else {
                 minOf(length - written, PREBUFFER_WRITE_CHUNK_BYTES)
             }
             val writeStarted = System.nanoTime()
-            val count = track.write(data, offset + written, writeLength, AudioTrack.WRITE_BLOCKING)
+            watchdog.writeStarted()
+            val count = try {
+                track.write(data, offset + written, writeLength, AudioTrack.WRITE_BLOCKING)
+            } finally {
+                watchdog.writeEnded()
+            }
             maxWriteMs = maxOf(maxWriteMs, (System.nanoTime() - writeStarted) / 1_000_000L)
-            if (count <= 0) break
+            if (count < 0) {
+                if (running) {
+                    Log.w(TAG, "AudioTrack write failed code=$count audioType=${format.audioType}")
+                    watchdog.request(AudioOutputWatchdog.Reason.WRITE_ERROR)
+                }
+                break
+            }
+            if (count == 0) {
+                // A track paused on purpose (close, rebuffering) refuses writes too: that is no fault.
+                if (running && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    watchdog.refused(writeStarted, System.nanoTime(), track.playbackHeadPosition)
+                } else watchdog.clearRefused()
+                break
+            }
+            watchdog.clearRefused()
             written += count
             bufferProgress.written(count)
             lastPcmWriteNs = System.nanoTime()
@@ -1098,6 +1204,8 @@ private class AudioRenderer(
 
     private fun maintainPlaybackBuffer() {
         val track = track ?: return
+        if (watchdog.pendingReason() != null) return
+        if (playbackStarted) watchdog.progressed(track.playbackHeadPosition.toLong() and 0xffff_ffffL, format.sampleRate)
         if (bufferProgress.shouldRebuffer(format.audioType, playbackStarted,
                 track.underrunCount > underrunsAtPlaybackStart, queue.isEmpty(), track.playbackHeadPosition)) {
             // The hardware buffer has actually drained. Pause without flushing or discarding PCM,
@@ -1125,7 +1233,7 @@ private class AudioRenderer(
             "dropped=${packetsDropped.getAndSet(0)} underruns=+${underruns - statsLastUnderruns} queue=${queue.size} " +
             "playing=$playbackStarted maxGapMs=${maxArrivalGapMs.getAndSet(0)} " +
             "sinceRxMs=${if (lastRx == 0L) -1 else (now - lastRx) / 1_000_000L} maxWriteMs=$maxWriteMs " +
-            "decoderDroppedTotal=$inputDropped outputBuffersTotal=$outputBuffers rebuffers=$rebufferCount ended=$force"
+            "callCatchUpMs=${callGuard?.droppedMs ?: 0} decoderDroppedTotal=$inputDropped outputBuffersTotal=$outputBuffers rebuffers=$rebufferCount ended=$force"
         Log.i(STATS_TAG, line)
         report(line)
         statsLastUnderruns = underruns
@@ -1170,6 +1278,10 @@ private class AudioRenderer(
                 // Best effort.
             }
         }
+        releaseTrack()
+    }
+
+    private fun releaseTrack() {
         val track = track
         this.track = null
         if (track != null) {
@@ -1199,6 +1311,7 @@ private class AudioRenderer(
         const val OPUS_CODEC_DELAY_NANOS = 6_500_000L
         const val OPUS_SEEK_PRE_ROLL_NANOS = 80_000_000L
         const val INPUT_TIMEOUT_US = 10_000L
+        const val CALL_PACKET_MS = 20
         const val AUDIO_POLL_MILLIS = 10L
         const val BUFFER_TAIL_WAIT_NS = 500_000_000L
         // Holds a burst after a Wi-Fi gap (~6 s of AAC) instead of dropping it.

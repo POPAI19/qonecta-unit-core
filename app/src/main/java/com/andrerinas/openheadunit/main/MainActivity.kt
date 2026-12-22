@@ -359,6 +359,10 @@ class MainActivity : BaseActivity() {
                             if (autoConnectInProgress) {
                                 AppLog.i("Auto-connect overlay: handshake complete, handing off to projection")
                                 endAutoConnect(success = true)
+                            } else if (state is CommManager.ConnectionState.HandshakeComplete &&
+                                !App.isPiPActive && !AapProjectionActivity.isForeground
+                            ) {
+                                bringProjectionToFront()
                             }
                         }
                         is CommManager.ConnectionState.Error -> {

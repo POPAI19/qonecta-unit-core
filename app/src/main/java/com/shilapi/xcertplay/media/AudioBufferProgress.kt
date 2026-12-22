@@ -17,5 +17,5 @@ internal class AudioBufferProgress(private val frameBytes: Int) {
 
     fun shouldRebuffer(audioType: String, playing: Boolean, underrunSinceStart: Boolean,
         compressedQueueEmpty: Boolean, rawHead: Int): Boolean =
-        audioType == "media" && playing && underrunSinceStart && compressedQueueEmpty && queuedBytes(rawHead) == 0L
+        (audioType == "media" || audioType == "telephony") && playing && underrunSinceStart && compressedQueueEmpty && queuedBytes(rawHead) == 0L
 }

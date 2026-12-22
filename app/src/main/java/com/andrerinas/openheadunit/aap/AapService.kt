@@ -1024,6 +1024,16 @@ class AapService : Service(), UsbReceiver.Listener {
                     is CommManager.ConnectionState.Connected -> onConnected()
                     is CommManager.ConnectionState.HandshakeComplete -> {
                         launchAapProjectionActivity()
+                        // Nothing reads the link until a surface exists, so EOF is invisible here.
+                        val session = commManager.transportGeneration
+                        serviceScope.launch {
+                            delay(PROJECTION_START_TIMEOUT_MS)
+                            if (commManager.transportGeneration == session &&
+                                commManager.connectionState.value is CommManager.ConnectionState.HandshakeComplete) {
+                                AppLog.w("AapService: projection never started; dropping the session")
+                                commManager.disconnect(sendByeBye = false, isUserExit = false)
+                            }
+                        }
                     }
                     is CommManager.ConnectionState.TransportStarted -> {
                         hasEverConnected = true
@@ -3673,6 +3683,7 @@ class AapService : Service(), UsbReceiver.Listener {
     // -------------------------------------------------------------------------
 
     companion object {
+        private const val PROJECTION_START_TIMEOUT_MS = 20_000L
         private const val CAR_PAUSE_KEEP_MS = 10 * 60 * 1000L
         /** Bind attempts before the wireless server gives up and reports the port unusable. */
         private const val BIND_ATTEMPTS = 3

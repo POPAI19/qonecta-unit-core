@@ -152,6 +152,8 @@ class CarPlayVpnService : VpnService() {
         releaseLocked()
     }
 
+    fun hasConnection(): Boolean = synchronized(sessionsLock) { sessions.isNotEmpty() }
+
     fun isAttached(): Boolean = active.get() && attachment != null
 
     override fun onRevoke() {

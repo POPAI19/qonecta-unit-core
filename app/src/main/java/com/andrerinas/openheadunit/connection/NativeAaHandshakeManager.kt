@@ -261,12 +261,16 @@ class NativeAaHandshakeManager(
                 AppLog.i("NativeAA: Bluetooth adapter turned back ON — restarting RFCOMM handshake server.")
                 stop()
                 start()
+            } else if (state == BluetoothAdapter.STATE_ON && startPendingBluetooth) {
+                start()
+                triggerPoke()
             } else if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
                 isRfcommListening = false
             }
         }
     }
     @Volatile private var isRfcommListening = false
+    @Volatile private var startPendingBluetooth = false
     @Volatile private var btStateReceiverRegistered = false
 
     private fun registerHfpDropWakeReceiver() {
@@ -499,9 +503,12 @@ class NativeAaHandshakeManager(
             // re-arm check) need to see this as genuinely stopped so they retry later,
             // instead of believing the listener sockets are up when nothing was ever opened.
             AppLog.e("NativeAA: Bluetooth adapter not available or disabled")
+            startPendingBluetooth = adapter != null
+            if (adapter != null) registerHfpDropWakeReceiver()
             return
         }
 
+        startPendingBluetooth = false
         isRunning = true
         aaListenersClosedForSession = false
         autoHeadsetClientCycleAttempted = false
@@ -1943,6 +1950,7 @@ class NativeAaHandshakeManager(
 
     fun stop() {
         isRunning = false
+        startPendingBluetooth = false
         unregisterHfpDropWakeReceiver()
         try { aaServerSocket?.close() } catch (e: Exception) {}
         try { hfpServerSocket?.close() } catch (e: Exception) {}
