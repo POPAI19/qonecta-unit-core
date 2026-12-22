@@ -3,7 +3,7 @@ name: Android CI
 on:
   pull_request:
   push:
-    branches: [ main ]
+    branches: [ main, 'fix/**' ]
 
 # Cancel superseded runs on the same ref (e.g. a new push to an open PR).
 concurrency:
@@ -58,8 +58,25 @@ jobs:
       # github flavor only: the playstore flavor cannot compile because
       # VpnControl.kt lives solely in app/src/github. When that source-set
       # split is fixed, add an assemblePlaystoreDebug build here.
-      - name: Test & Assemble github APKs
-        run: ./gradlew :app:testGithubDebugUnitTest :app:assembleGithubDebug :app:assembleGithubRelease --stacktrace
+      # One signing key for every build of this fork, so a new version installs over the previous one.
+      - name: Keep the signing key between builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: car-debug-keystore-v1
+
+      - name: Create the signing key once
+        run: |
+          mkdir -p ~/.android
+          [ -f ~/.android/debug.keystore ] || keytool -genkeypair -keystore ~/.android/debug.keystore \
+            -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Assemble the car APK
+        run: ./gradlew :app:assembleGithubCoche --stacktrace
+
+      - name: Unit tests
+        run: ./gradlew :app:testGithubDebugUnitTest --continue --stacktrace
 
       - name: Upload unit test report
         if: always()
@@ -71,10 +88,10 @@ jobs:
             app/build/test-results/testGithubDebugUnitTest
           if-no-files-found: warn
 
-      - name: Upload debug APK
+      - name: Upload car APK
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qonecta-unit-core-debug-apk
-          path: app/build/outputs/apk/github/debug/*.apk
+          name: qonecta-unit-core-car-apk
+          path: app/build/outputs/apk/github/coche/*.apk
           if-no-files-found: warn
